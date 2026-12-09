@@ -1,0 +1,61 @@
+services:
+  llama:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    environment:
+      LLAMA_CACHE: /models
+    volumes:
+      - models:/models
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    command: >
+      -hf tencent/Hy-MT3-7B-GGUF:${QUANT:-Q4_K_M}
+      --jinja --metrics -c ${CTX_SIZE:-8192} -ngl ${N_GPU_LAYERS:-0}
+      --host 0.0.0.0 --port 8080
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+    restart: unless-stopped
+
+  api:
+    build: .
+    environment:
+      LLAMA_URL: http://llama:8080
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: utility
+    env_file: [.env]
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+      - "10.10.10.10:80:8000"   # origin thật của tunnel (xem log cloudflared)
+    volumes:
+      - stats:/stats:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [utility]   # chỉ để đọc số liệu GPU
+    depends_on:
+      llama:
+        condition: service_healthy
+    restart: unless-stopped
+
+  collector:   # nội bộ, không mở cổng; giữ docker.sock tách khỏi API public
+    build: .
+    command: ["python", "-m", "app.collector"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - stats:/stats
+    restart: unless-stopped
+
+volumes:
+  stats:
+  models:

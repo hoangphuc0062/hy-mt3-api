@@ -1,0 +1,18 @@
+from pydantic_settings import BaseSettings
+
+
+class Settings(BaseSettings):
+    llama_url: str = "http://localhost:8080"
+    timeout: float = 300.0
+    rate_limit_per_min: int = 30   # mỗi IP, 0 = tắt
+    max_chars: int = 5000          # mỗi đoạn q
+    api_key: str = ""  # rỗng = không yêu cầu key (chỉ nên dùng nội bộ)
+    # Tham số khuyến nghị của Tencent cho Hy-MT3 1.8B/7B
+    temperature: float = 0.7
+    top_p: float = 0.6
+    top_k: int = 20
+    repetition_penalty: float = 1.05
+    max_tokens: int = 4096
+
+
+settings = Settings()
