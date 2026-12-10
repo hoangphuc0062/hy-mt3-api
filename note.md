@@ -2,3 +2,4 @@
 Chạy docker compose up -d --build.
 Chạy docker compose exec -T api python - < scripts/bench.py, rồi tăng PARALLEL đến khi token/s không tăng nữa.
 Sửa dòng 10.10.10.10:80 trong docker-compose.yml nếu máy đó không có IP này.
+test
