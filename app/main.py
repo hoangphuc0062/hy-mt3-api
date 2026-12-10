@@ -102,6 +102,8 @@ API dịch máy chạy model Hy-MT3-7B.
 Riêng `/translate` còn nhận `api_key` trong body.
 
 **Giới hạn:** các request dịch bị giới hạn số lần mỗi phút theo IP (429).
+
+**Ngủ khi rảnh:** sau một thời gian không có request dịch, model được gỡ khỏi GPU. Request đầu tiên sau đó chậm hơn vì phải nạp lại model. Client nên đặt timeout ít nhất 30 giây.
 """
 
 app = FastAPI(title="Hy-MT3-7B Translation API", version="1.0.0", description=DESCRIPTION,
@@ -389,7 +391,7 @@ async def _sse_body(first: str | None, deltas):
 
 
 @app.get("/health", tags=["Hệ thống"], summary="Trạng thái API và model",
-         responses={503: {"description": "Model chưa sẵn sàng"}})
+         responses={503: {"description": "API không gọi được llama-server"}})
 async def health():
     try:
         r = await app.state.http.get("/health")

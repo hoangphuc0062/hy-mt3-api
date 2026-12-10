@@ -16,6 +16,7 @@ services:
       -hf tencent/Hy-MT3-7B-GGUF:${QUANT:-Q4_K_M}
       --jinja --metrics -c ${CTX_SIZE:-8192} -ngl ${N_GPU_LAYERS:-0}
       -np ${PARALLEL:-4} --kv-unified
+      --sleep-idle-seconds ${IDLE_SLEEP_SECONDS:-300}
       --host 0.0.0.0 --port 8080
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:8080/health"]
