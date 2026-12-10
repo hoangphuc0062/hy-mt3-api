@@ -1,0 +1,12 @@
+{"text": "Hello, how are you?", "target_lang": "vi", "reference": "Xin chào, bạn có khỏe không?"}
+{"text": "The weather is really nice today.", "target_lang": "vi", "reference": "Hôm nay thời tiết thật đẹp."}
+{"text": "Thank you very much for your help.", "target_lang": "vi", "reference": "Cảm ơn bạn rất nhiều vì sự giúp đỡ."}
+{"text": "Please send me the report by Friday.", "target_lang": "vi", "reference": "Vui lòng gửi cho tôi báo cáo trước thứ Sáu."}
+{"text": "I would like to book a table for two.", "target_lang": "vi", "reference": "Tôi muốn đặt một bàn cho hai người."}
+{"text": "今日はいい天気ですね。", "target_lang": "vi", "reference": "Hôm nay thời tiết đẹp nhỉ."}
+{"text": "ありがとうございます。また明日会いましょう。", "target_lang": "vi", "reference": "Cảm ơn bạn. Hẹn gặp lại vào ngày mai nhé."}
+{"text": "電車が遅れているので、少し待ってください。", "target_lang": "vi", "reference": "Vì tàu bị trễ, xin vui lòng đợi một chút."}
+{"text": "Cảm ơn bạn đã góp ý.", "target_lang": "en", "reference": "Thank you for your feedback."}
+{"text": "Hôm nay trời mưa to nên tôi ở nhà.", "target_lang": "en", "reference": "It rained heavily today, so I stayed at home."}
+{"text": "I study Japanese every day.", "target_lang": "ja", "reference": "私は毎日日本語を勉強しています。"}
+{"text": "Cuộc họp sẽ bắt đầu lúc 9 giờ sáng.", "target_lang": "ja", "reference": "会議は午前9時に始まります。"}

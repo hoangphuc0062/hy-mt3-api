@@ -1,12 +1,15 @@
 import asyncio
 import hmac
+import json
+import logging
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi import Depends, FastAPI, HTTPException, Request, Security
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 
 from .config import settings
@@ -15,16 +18,34 @@ from .monitor import router as monitor_router
 from .languages import resolve
 from .prompts import build_prompt
 
+logger = logging.getLogger("uvicorn.error")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.http = httpx.AsyncClient(base_url=settings.llama_url, timeout=settings.timeout)
+    # retries=2: chỉ retry khi lỗi kết nối (không retry timeout hay lỗi HTTP)
+    app.state.http = httpx.AsyncClient(base_url=settings.llama_url, timeout=settings.timeout,
+                                       transport=httpx.AsyncHTTPTransport(retries=2))
     yield
     await app.state.http.aclose()
 
 
-app = FastAPI(title="Hy-MT3-7B Translation API", version="1.0.0", lifespan=lifespan)
-app.include_router(monitor_router)
+DESCRIPTION = """
+API dịch máy chạy model Hy-MT3-7B.
+
+* **/v1/…**: API chính, nhận mọi mã ngôn ngữ trong `GET /v1/languages`.
+* **/translate**, **/languages**: tương thích LibreTranslate, chỉ `en`, `ja`, `vi`.
+
+**Xác thực:** bấm **Authorize** và nhập API key (`X-API-Key`, hoặc `Authorization: Bearer <key>`).
+Riêng `/translate` còn nhận `api_key` trong body.
+
+**Giới hạn:** các request dịch bị giới hạn số lần mỗi phút theo IP (429).
+"""
+
+app = FastAPI(title="Hy-MT3-7B Translation API", version="1.0.0", description=DESCRIPTION,
+              lifespan=lifespan, swagger_ui_parameters={"persistAuthorization": True})
+if settings.show_monitor:
+    app.include_router(monitor_router)
 
 
 def key_ok(*candidates: str) -> bool:
@@ -32,8 +53,19 @@ def key_ok(*candidates: str) -> bool:
         hmac.compare_digest(c.encode(), settings.api_key.encode()) for c in candidates if c)
 
 
-async def require_key(authorization: str = Header(default=""), x_api_key: str = Header(default="")):
-    if not key_ok(x_api_key, authorization.removeprefix("Bearer ")):
+# Khai báo dạng security scheme để Swagger có nút Authorize
+x_key_header = APIKeyHeader(name="X-API-Key", scheme_name="ApiKey", auto_error=False)
+auth_header = APIKeyHeader(name="Authorization", scheme_name="Bearer", auto_error=False,
+                           description="Nhập: Bearer <key>")
+
+
+async def header_keys(x_api_key: str | None = Security(x_key_header),
+                      authorization: str | None = Security(auth_header)) -> tuple[str, str]:
+    return x_api_key or "", (authorization or "").removeprefix("Bearer ")
+
+
+async def require_key(keys: tuple[str, str] = Depends(header_keys)):
+    if not key_ok(*keys):
         raise HTTPException(401, "API key không hợp lệ")
 
 
@@ -70,6 +102,8 @@ class TranslateRequest(BaseModel):
     html: bool = False
     diverse: bool = False  # lấy mẫu rộng hơn, dùng cho alternatives
 
+    model_config = {"json_schema_extra": {"examples": [{"text": "今天天气真好。", "target_lang": "vi"}]}}
+
 
 class TranslateResponse(BaseModel):
     translation: str
@@ -81,11 +115,13 @@ class BatchRequest(BaseModel):
     target_lang: str
     glossary: dict[str, str] | None = None
 
+    model_config = {"json_schema_extra": {"examples": [{"texts": ["Hello", "Thank you"], "target_lang": "vi"}]}}
 
-async def _translate(req: TranslateRequest) -> str:
+
+def _payload(req: TranslateRequest) -> dict:
     prompt = build_prompt(req.text, req.target_lang, zh_prompt=req.chinese_prompt,
                           glossary=req.glossary, style=req.style, html=req.html)
-    payload = {
+    return {
         "messages": [{"role": "user", "content": prompt}],  # model không dùng system prompt
         "temperature": req.temperature if req.temperature is not None else settings.temperature,
         "top_p": 0.95 if req.diverse else settings.top_p,
@@ -93,16 +129,95 @@ async def _translate(req: TranslateRequest) -> str:
         "repeat_penalty": settings.repetition_penalty,
         "max_tokens": req.max_tokens or settings.max_tokens,
     }
+
+
+def _log_call(kind: str, queue_ms: float, model_ms: float, usage: dict | None, finish: str | None, cache: str):
+    # Không ghi text, prompt, bản dịch hay API key; finish=length (bị cắt) thì log cảnh báo
+    u = usage or {}
+    args = (kind, queue_ms, model_ms, u.get("prompt_tokens"), u.get("completion_tokens"), finish, cache)
+    (logger.warning if finish == "length" else logger.info)(
+        "%s queue=%dms model=%dms prompt_tokens=%s completion_tokens=%s finish=%s cache=%s", *args)
+
+
+# shortcut: cache LRU chỉ trong bộ nhớ của process, mất khi restart và không chia sẻ giữa worker
+_cache: OrderedDict[str, str] = OrderedDict()
+CACHE_MAX = 1000
+
+
+async def _translate(req: TranslateRequest) -> str:
+    payload = _payload(req)
+    key = None if req.diverse else json.dumps(payload, sort_keys=True)  # diverse không dùng cache
+    if key and key in _cache:
+        _cache.move_to_end(key)
+        _log_call("translate", 0, 0, None, "stop", "hit")
+        return _cache[key]
+    t_q = time.perf_counter()
     async with _sem:
+        t_m = time.perf_counter()
         try:
             r = await app.state.http.post("/v1/chat/completions", json=payload)
             r.raise_for_status()
         except httpx.HTTPError as e:
             raise HTTPException(502, f"llama-server lỗi: {e}")
-    return r.json()["choices"][0]["message"]["content"].strip()
+    data = r.json()
+    choice = data["choices"][0]
+    out = choice["message"]["content"].strip()
+    finish = choice.get("finish_reason")
+    _log_call("translate", (t_m - t_q) * 1000, (time.perf_counter() - t_m) * 1000, data.get("usage"), finish,
+              "miss" if key else "off")
+    if key and finish == "stop":  # chỉ lưu kết quả đã dịch xong, không lưu bản bị cắt
+        _cache[key] = out
+        if len(_cache) > CACHE_MAX:
+            _cache.popitem(last=False)
+    return out
 
 
-@app.get("/health")
+def _sse_line(obj: dict) -> str:
+    return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+
+async def _model_deltas(payload: dict):
+    """Đọc SSE của llama-server và yield từng delta. Giữ _sem suốt stream; dừng sớm (client ngắt) cũng nhả."""
+    t_q = time.perf_counter()
+    async with _sem:
+        t_m = time.perf_counter()
+        usage, finish = None, None
+        try:
+            async with app.state.http.stream("POST", "/v1/chat/completions", json=payload) as r:
+                if r.status_code >= 400:  # lỗi HTTP trước chunk đầu -> 502 ở endpoint
+                    raise HTTPException(502, f"llama-server lỗi: HTTP {r.status_code}")
+                async for line in r.aiter_lines():
+                    if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+                        continue
+                    obj = json.loads(line[5:])
+                    usage = obj.get("usage") or usage
+                    choices = obj.get("choices") or []
+                    if not choices:
+                        continue
+                    finish = choices[0].get("finish_reason") or finish
+                    delta = (choices[0].get("delta") or {}).get("content")
+                    if delta:
+                        yield delta
+        finally:
+            # finish=None nghĩa là stream bị ngắt trước khi llama-server báo xong
+            _log_call("stream", (t_m - t_q) * 1000, (time.perf_counter() - t_m) * 1000, usage, finish, "off")
+
+
+async def _sse_body(first: str | None, deltas):
+    try:
+        if first is not None:
+            yield _sse_line({"delta": first})
+            async for d in deltas:
+                yield _sse_line({"delta": d})
+        yield "data: [DONE]\n\n"
+    except Exception as e:  # lỗi giữa stream: báo bằng event error, không gửi [DONE]
+        yield _sse_line({"error": f"llama-server lỗi: {e}"})
+    finally:
+        await deltas.aclose()
+
+
+@app.get("/health", tags=["Hệ thống"], summary="Trạng thái API và model",
+         responses={503: {"description": "Model chưa sẵn sàng"}})
 async def health():
     try:
         r = await app.state.http.get("/health")
@@ -111,22 +226,43 @@ async def health():
         raise HTTPException(503, "model chưa sẵn sàng")
 
 
-@app.get("/v1/languages")
+@app.get("/v1/languages", tags=["Dịch (v1)"], summary="Danh sách mã ngôn ngữ")
 async def languages():
     return {code: en for code, (en, _) in LANGS.items()}
 
 
-@app.post("/v1/translate", response_model=TranslateResponse, dependencies=[Depends(require_key)])
+V1_ERRORS = {401: {"description": "API key không hợp lệ"}, 429: {"description": "Quá giới hạn tần suất"},
+             502: {"description": "llama-server lỗi"}}
+
+
+@app.post("/v1/translate", response_model=TranslateResponse, dependencies=[Depends(require_key)],
+          tags=["Dịch (v1)"], summary="Dịch một đoạn văn", responses=V1_ERRORS)
 async def translate(req: TranslateRequest):
     return TranslateResponse(translation=await _translate(req), target_lang=req.target_lang)
 
 
-@app.post("/v1/translate/batch", dependencies=[Depends(require_key)])
+@app.post("/v1/translate/batch", dependencies=[Depends(require_key)],
+          tags=["Dịch (v1)"], summary="Dịch nhiều đoạn (tối đa 32)", responses=V1_ERRORS)
 async def translate_batch(req: BatchRequest):
     outs = await asyncio.gather(*(
         _translate(TranslateRequest(text=t, target_lang=req.target_lang, glossary=req.glossary))
         for t in req.texts))
     return {"translations": outs, "target_lang": req.target_lang}
+
+
+@app.post("/v1/translate/stream", dependencies=[Depends(require_key)],
+          tags=["Dịch (v1)"], summary="Dịch và stream từng phần (SSE)", responses=V1_ERRORS)
+async def translate_stream(req: TranslateRequest):
+    """`text/event-stream`: mỗi dòng `data: {"delta": "..."}`, kết thúc bằng `data: [DONE]`.
+    Lỗi trước phần đầu tiên trả 502; lỗi giữa chừng gửi `data: {"error": "..."}` và không có `[DONE]`. Không dùng cache."""
+    deltas = _model_deltas({**_payload(req), "stream": True, "stream_options": {"include_usage": True}})
+    try:
+        first = await deltas.__anext__()  # chờ chunk đầu để lỗi kết nối còn trả được HTTP 502
+    except StopAsyncIteration:
+        first = None
+    except httpx.HTTPError as e:
+        raise HTTPException(502, f"llama-server lỗi: {e}")
+    return StreamingResponse(_sse_body(first, deltas), media_type="text/event-stream")
 
 
 # ---------------------------------------------------------------------------
@@ -143,6 +279,9 @@ class LTRequest(BaseModel):
     format: str = "text"
     alternatives: int = Field(default=0, ge=0)
     api_key: str = ""
+
+    model_config = {"json_schema_extra": {"examples": [
+        {"q": "Hello", "source": "en", "target": "vi", "format": "text", "alternatives": 0}]}}
 
 
 def _lt_error(status: int, msg: str):
@@ -163,9 +302,13 @@ async def _lt_one(text: str, target: str, html: bool, n_alt: int) -> tuple[str, 
     return main, out[:n_alt]
 
 
-@app.post("/translate")
-async def lt_translate(req: LTRequest, authorization: str = Header(default=""), x_api_key: str = Header(default="")):
-    if not key_ok(req.api_key, x_api_key, authorization.removeprefix("Bearer ")):
+@app.post("/translate", tags=["LibreTranslate"], summary="Dịch (tương thích LibreTranslate)",
+          responses={400: {"description": "Tham số không hợp lệ"}, 403: {"description": "API key không hợp lệ"},
+                     429: {"description": "Quá giới hạn tần suất"}, 502: {"description": "llama-server lỗi"}})
+async def lt_translate(req: LTRequest, keys: tuple[str, str] = Depends(header_keys)):
+    """`q` là chuỗi hoặc mảng (tối đa 32, hoặc 8 khi `alternatives` > 0). `source`: en, ja, vi, auto.
+    `target`: en, ja, vi. `format`: text hoặc html."""
+    if not key_ok(req.api_key, *keys):
         return _lt_error(403, "Invalid API key")
     if req.target not in LT_LANGS:
         return _lt_error(400, f"{req.target} is not supported (en, ja, vi)")
@@ -190,6 +333,6 @@ async def lt_translate(req: LTRequest, authorization: str = Header(default=""), 
     return {"translatedText": [m for m, _ in res], "alternatives": [a for _, a in res]}
 
 
-@app.get("/languages")
+@app.get("/languages", tags=["LibreTranslate"], summary="Ngôn ngữ hỗ trợ")
 async def lt_languages():
     return [{"code": c, "name": n, "targets": [t for t in LT_LANGS if t != c]} for c, n in LT_LANGS.items()]

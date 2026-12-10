@@ -49,6 +49,7 @@ services:
     restart: unless-stopped
 
   collector:   # nội bộ, không mở cổng; giữ docker.sock tách khỏi API public
+    profiles: [monitor]   # chỉ chạy khi: docker compose --profile monitor up -d
     build: .
     command: ["python", "-m", "app.collector"]
     volumes:

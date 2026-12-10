@@ -4,6 +4,7 @@ from pydantic_settings import BaseSettings
 class Settings(BaseSettings):
     llama_url: str = "http://localhost:8080"
     timeout: float = 300.0
+    show_monitor: bool = False     # trang tài nguyên / và /api/stats
     rate_limit_per_min: int = 30   # mỗi IP, 0 = tắt
     max_chars: int = 5000          # mỗi đoạn q
     api_key: str = ""  # rỗng = không yêu cầu key (chỉ nên dùng nội bộ)
