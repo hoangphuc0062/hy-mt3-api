@@ -18,7 +18,7 @@ collector (profile `monitor`, mặc định tắt) ──► volume `stats` ─�
 Luồng một request dịch:
 ```
 rate limit (429) → kiểm tra dữ liệu (422) → API key (401; /translate: 403)
-  → build_prompt (không có system prompt) → Semaphore(4)
+  → build_prompt (không có system prompt) → cache → hàng đợi (đầy: 503) → slot model
   → llama-server (lỗi: 502) → JSON
 ```
 
@@ -53,13 +53,17 @@ curl -X POST localhost:8000/v1/translate -H 'X-API-Key: <key>' -H 'content-type:
 | `QUANT`, `CTX_SIZE`, `N_GPU_LAYERS` | model và llama-server (không đặt `N_GPU_LAYERS` thì là 0 = chạy CPU) |
 | `API_PORT` | cổng trên `127.0.0.1` (mặc định 8000) |
 | `API_KEY` | rỗng = **không** yêu cầu key |
+| `CORS_ORIGINS` | origin được gọi API từ trình duyệt, cách nhau dấu phẩy (mặc định `*`; rỗng = tắt CORS) |
 | `RATE_LIMIT_PER_MIN` | số `POST` mỗi phút mỗi IP cho `/translate` và `/v1/*` (30; 0 = tắt) |
 | `MAX_CHARS` | độ dài tối đa mỗi đoạn của `/translate` (5000) |
 | `SHOW_MONITOR` | bật trang tài nguyên |
+| `PARALLEL` | số request model chạy song song (4), áp cho cả llama-server và API; `CTX_SIZE` dùng chung giữa các slot |
+| `MAX_QUEUE` | số lệnh được chờ slot (32); đầy thì trả 503 |
+| `REDIS_URL`, `CACHE_TTL` | cache và rate limit dùng chung (compose đã đặt sẵn); Redis lỗi thì dùng RAM |
 
 ## Log, cache, retry
 - Mỗi lần gọi model ghi một dòng vào log `uvicorn.error`: `queue`, `model` (ms), số token, `finish`, `cache`. `finish=length` (bị cắt) ghi mức WARNING. Không ghi nội dung dịch hay key.
-- Cache LRU 1000 mục trong bộ nhớ của process (mất khi restart). Chỉ lưu kết quả `finish=stop`; `diverse` và stream không dùng cache.
+- Cache hai tầng: LRU 1000 mục trong process và Redis (TTL 7 ngày). Request trùng nhau đến cùng lúc chỉ gọi model một lần. Chỉ lưu kết quả `finish=stop`; `diverse` và stream không dùng cache.
 - Client tới llama-server tự retry 2 lần khi lỗi kết nối (không retry timeout hay lỗi HTTP).
 
 ## Log ra file (trên host)
@@ -75,6 +79,9 @@ Log nằm trên host ở `./logs`, **mỗi ngày một file** `logs/YYYY-MM-DD.l
 
 ## Đánh giá chất lượng
 `EVAL_URL=http://127.0.0.1:8000 API_KEY=<key> python scripts/eval.py` — dịch các câu trong `scripts/eval_set.jsonl`, in chrF từng câu và trung bình. Các reference là seed do máy viết, cần người kiểm tra lại trước khi tin số liệu.
+
+## Đo thông lượng (chọn `PARALLEL` cho từng máy)
+`docker compose exec -T api python - < scripts/bench.py` — gọi thẳng llama-server, in req/s, token/s và p50 theo mức đồng thời.
 
 ## Test
 `pip install -r requirements.txt && python -m pytest tests`

@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import json
 import logging
@@ -141,3 +142,57 @@ def test_file_log_gets_info_once(tmp_path):
                     lg.removeHandler(h)
                     h.close()
             lg.setLevel(logging.NOTSET)
+
+
+def test_cors_preflight_and_429(llama, monkeypatch):
+    llama(lambda request: httpx.Response(200, json=_chat("ok")))
+    monkeypatch.setattr(settings, "rate_limit_per_min", 1)
+    main._hits.clear()
+    origin = {"Origin": "https://web.example"}
+    c = TestClient(main.app)
+    r = c.options("/v1/translate", headers={**origin, "Access-Control-Request-Method": "POST",
+                                            "Access-Control-Request-Headers": "x-api-key,content-type"})
+    assert r.status_code == 200 and r.headers["access-control-allow-origin"] == "*"
+    c.post("/v1/translate", json={}, headers=origin)
+    r = c.post("/v1/translate", json={}, headers=origin)
+    assert r.status_code == 429 and r.headers["access-control-allow-origin"] == "*"
+    main._hits.clear()
+
+
+def test_coalesce_identical_and_shed_when_full(llama, monkeypatch):
+    calls = {"n": 0}
+
+    async def run():
+        gate = asyncio.Event()
+
+        async def handler(request):
+            calls["n"] += 1
+            await gate.wait()
+            return httpx.Response(200, json=_chat("ok"))
+
+        llama(handler)
+        monkeypatch.setattr(main, "_sem", asyncio.Semaphore(1))
+        monkeypatch.setattr(settings, "max_queue", 0)
+        req = main.TranslateRequest(text="same", target_lang="vi")
+        same = [asyncio.create_task(main._translate(req)) for _ in range(3)]
+        await asyncio.sleep(0.05)
+        with pytest.raises(main.HTTPException) as e:
+            await main._translate(main.TranslateRequest(text="other", target_lang="vi"))
+        assert e.value.status_code == 503
+        gate.set()
+        assert await asyncio.gather(*same) == ["ok"] * 3
+
+    asyncio.run(run())
+    assert calls["n"] == 1
+
+
+def test_redis_down_falls_back_to_ram(llama, monkeypatch):
+    llama(lambda request: httpx.Response(200, json=_chat("ok")))
+    monkeypatch.setattr(main, "rdb", main.redis.from_url("redis://127.0.0.1:1", socket_connect_timeout=0.1))
+    monkeypatch.setattr(settings, "rate_limit_per_min", 1)
+    main._hits.clear()
+    c = TestClient(main.app)
+    body = {"text": "Hello", "target_lang": "vi"}
+    assert c.post("/v1/translate", json=body).json()["translation"] == "ok"
+    assert c.post("/v1/translate", json=body).status_code == 429
+    main._hits.clear()

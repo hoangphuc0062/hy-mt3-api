@@ -15,6 +15,7 @@ services:
     command: >
       -hf tencent/Hy-MT3-7B-GGUF:${QUANT:-Q4_K_M}
       --jinja --metrics -c ${CTX_SIZE:-8192} -ngl ${N_GPU_LAYERS:-0}
+      -np ${PARALLEL:-4} --kv-unified
       --host 0.0.0.0 --port 8080
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:8080/health"]
@@ -29,6 +30,8 @@ services:
     environment:
       LLAMA_URL: http://llama:8080
       LOG_DIR: /srv/logs
+      REDIS_URL: redis://redis:6379/0
+      MAX_CONCURRENCY: ${PARALLEL:-4}
       TZ: Asia/Ho_Chi_Minh          # xoay log đúng nửa đêm giờ Việt Nam
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: utility
@@ -49,6 +52,13 @@ services:
     depends_on:
       llama:
         condition: service_healthy
+      redis:
+        condition: service_started   # Redis chết thì api vẫn chạy bằng RAM
+    restart: unless-stopped
+
+  redis:   # nội bộ, không mở cổng; chỉ là cache nên không ghi đĩa
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
     restart: unless-stopped
 
   collector:   # nội bộ, không mở cổng; giữ docker.sock tách khỏi API public

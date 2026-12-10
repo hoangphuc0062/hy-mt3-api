@@ -1,5 +1,6 @@
 import asyncio
 import glob
+import hashlib
 import hmac
 import json
 import logging
@@ -10,7 +11,9 @@ from collections import OrderedDict, defaultdict, deque
 from contextlib import asynccontextmanager
 
 import httpx
+import redis.asyncio as redis
 from fastapi import Depends, FastAPI, HTTPException, Request, Security
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
@@ -128,6 +131,28 @@ async def require_key(keys: tuple[str, str] = Depends(header_keys)):
         raise HTTPException(401, "API key không hợp lệ")
 
 
+# Timeout ngắn: Redis chậm hay chết thì dùng RAM, không được kéo chậm việc dịch
+rdb = (redis.from_url(settings.redis_url, decode_responses=True, socket_timeout=0.2, socket_connect_timeout=0.2)
+       if settings.redis_url else None)
+
+
+async def _over_limit(ip: str) -> bool:
+    if rdb:
+        try:  # cửa sổ cố định theo phút
+            key = f"rl:{ip}:{int(time.time() // 60)}"
+            n, _ = await rdb.pipeline().incr(key).expire(key, 120).execute()
+            return n > settings.rate_limit_per_min
+        except redis.RedisError as e:
+            logger.warning(f"Redis lỗi (rate limit dùng RAM): {e}")
+    q, now = _hits[ip], time.monotonic()
+    while q and now - q[0] > 60:
+        q.popleft()
+    if len(q) >= settings.rate_limit_per_min:
+        return True
+    q.append(now)
+    return False
+
+
 # Giới hạn tần suất theo IP thật (Cloudflare gửi CF-Connecting-IP). Chỉ áp cho endpoint dịch.
 _hits: dict[str, deque] = defaultdict(deque)
 
@@ -137,17 +162,40 @@ async def rate_limit(request: Request, call_next):
     p = request.url.path
     if settings.rate_limit_per_min and request.method == "POST" and (p == "/translate" or p.startswith("/v1/")):
         ip = request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "?")
-        q, now = _hits[ip], time.monotonic()
-        while q and now - q[0] > 60:
-            q.popleft()
-        if len(q) >= settings.rate_limit_per_min:
+        if await _over_limit(ip):
             return JSONResponse({"error": "Too many requests"}, status_code=429, headers={"Retry-After": "10"})
-        q.append(now)
     return await call_next(request)
 
 
-# llama-server mặc định có số slot hữu hạn; giới hạn đồng thời cho batch
-_sem = asyncio.Semaphore(4)
+# Thêm sau rate_limit để nằm ngoài cùng: response 429 cũng có header CORS.
+# Không bật allow_credentials: xác thực bằng header/body, không dùng cookie.
+if origins := [o.strip().rstrip("/") for o in settings.cors_origins.split(",") if o.strip()]:
+    app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET", "POST"],
+                       allow_headers=["*"], expose_headers=["Retry-After"])
+
+
+# llama-server có số slot hữu hạn; phần vượt quá phải chờ, và hàng chờ có giới hạn
+_sem = asyncio.Semaphore(settings.max_concurrency)
+_waiting = 0
+
+
+def _check_queue():
+    if _sem.locked() and _waiting >= settings.max_queue:
+        raise HTTPException(503, "Hệ thống đang quá tải, thử lại sau", headers={"Retry-After": "5"})
+
+
+@asynccontextmanager
+async def _slot():
+    global _waiting
+    _waiting += 1
+    try:
+        await _sem.acquire()
+    finally:
+        _waiting -= 1
+    try:
+        yield
+    finally:
+        _sem.release()
 
 
 class TranslateRequest(BaseModel):
@@ -211,15 +259,43 @@ _cache: OrderedDict[str, str] = OrderedDict()
 CACHE_MAX = 1000
 
 
-async def _translate(req: TranslateRequest) -> str:
-    payload = _payload(req)
-    key = None if req.diverse else json.dumps(payload, sort_keys=True)  # diverse không dùng cache
-    if key and key in _cache:
+def _remember(key: str, out: str):
+    _cache[key] = out
+    _cache.move_to_end(key)
+    if len(_cache) > CACHE_MAX:
+        _cache.popitem(last=False)
+
+
+def _redis_key(key: str) -> str:
+    return "tr:" + hashlib.sha256(key.encode()).hexdigest()
+
+
+async def _cache_get(key: str) -> str | None:
+    if key in _cache:
         _cache.move_to_end(key)
-        _log_call("translate", 0, 0, None, "stop", "hit")
         return _cache[key]
+    if rdb:
+        try:
+            if (out := await rdb.get(_redis_key(key))) is not None:
+                _remember(key, out)
+                return out
+        except redis.RedisError as e:
+            logger.warning(f"Redis lỗi (đọc cache): {e}")
+    return None
+
+
+async def _cache_put(key: str, out: str):
+    _remember(key, out)
+    if rdb:
+        try:
+            await rdb.set(_redis_key(key), out, ex=settings.cache_ttl)
+        except redis.RedisError as e:
+            logger.warning(f"Redis lỗi (ghi cache): {e}")
+
+
+async def _call_model(payload: dict, key: str | None) -> str:
     t_q = time.perf_counter()
-    async with _sem:
+    async with _slot():
         t_m = time.perf_counter()
         try:
             r = await app.state.http.post("/v1/chat/completions", json=payload)
@@ -233,10 +309,38 @@ async def _translate(req: TranslateRequest) -> str:
     _log_call("translate", (t_m - t_q) * 1000, (time.perf_counter() - t_m) * 1000, data.get("usage"), finish,
               "miss" if key else "off")
     if key and finish == "stop":  # chỉ lưu kết quả đã dịch xong, không lưu bản bị cắt
-        _cache[key] = out
-        if len(_cache) > CACHE_MAX:
-            _cache.popitem(last=False)
+        await _cache_put(key, out)
     return out
+
+
+# Request giống hệt nhau đến cùng lúc chỉ gọi model một lần (trong phạm vi một process)
+_inflight: dict[str, asyncio.Task] = {}
+
+
+def _forget(key: str, task: asyncio.Task):
+    _inflight.pop(key, None)
+    if not task.cancelled():
+        task.exception()  # đánh dấu đã đọc, kể cả khi mọi client đã ngắt
+
+
+async def _translate(req: TranslateRequest, shed: bool = True) -> str:
+    """shed=False: batch đã kiểm tra hàng đợi một lần ở đầu request, không bỏ giữa chừng."""
+    payload = _payload(req)
+    if req.diverse:  # diverse không dùng cache
+        if shed:
+            _check_queue()
+        return await _call_model(payload, None)
+    key = json.dumps(payload, sort_keys=True)
+    if (out := await _cache_get(key)) is not None:
+        _log_call("translate", 0, 0, None, "stop", "hit")
+        return out
+    task = _inflight.get(key)
+    if task is None:
+        if shed:
+            _check_queue()
+        task = _inflight[key] = asyncio.create_task(_call_model(payload, key))
+        task.add_done_callback(lambda t: _forget(key, t))
+    return await asyncio.shield(task)  # một client ngắt không huỷ kết quả của client khác
 
 
 def _sse_line(obj: dict) -> str:
@@ -244,9 +348,10 @@ def _sse_line(obj: dict) -> str:
 
 
 async def _model_deltas(payload: dict):
-    """Đọc SSE của llama-server và yield từng delta. Giữ _sem suốt stream; dừng sớm (client ngắt) cũng nhả."""
+    """Đọc SSE của llama-server và yield từng delta. Giữ slot suốt stream; dừng sớm (client ngắt) cũng nhả."""
     t_q = time.perf_counter()
-    async with _sem:
+    _check_queue()
+    async with _slot():
         t_m = time.perf_counter()
         usage, finish = None, None
         try:
@@ -299,7 +404,8 @@ async def languages():
 
 
 V1_ERRORS = {401: {"description": "API key không hợp lệ"}, 429: {"description": "Quá giới hạn tần suất"},
-             502: {"description": "llama-server lỗi"}}
+             502: {"description": "llama-server lỗi"},
+             503: {"description": "Hàng đợi đầy"}}
 
 
 @app.post("/v1/translate", response_model=TranslateResponse, dependencies=[Depends(require_key)],
@@ -311,8 +417,9 @@ async def translate(req: TranslateRequest):
 @app.post("/v1/translate/batch", dependencies=[Depends(require_key)],
           tags=["Dịch (v1)"], summary="Dịch nhiều đoạn (tối đa 32)", responses=V1_ERRORS)
 async def translate_batch(req: BatchRequest):
+    _check_queue()
     outs = await asyncio.gather(*(
-        _translate(TranslateRequest(text=t, target_lang=req.target_lang, glossary=req.glossary))
+        _translate(TranslateRequest(text=t, target_lang=req.target_lang, glossary=req.glossary), shed=False)
         for t in req.texts))
     return {"translations": outs, "target_lang": req.target_lang}
 
@@ -356,9 +463,10 @@ def _lt_error(status: int, msg: str):
 
 
 async def _lt_one(text: str, target: str, html: bool, n_alt: int) -> tuple[str, list[str]]:
-    main_task = _translate(TranslateRequest(text=text, target_lang=target, html=html))
+    main_task = _translate(TranslateRequest(text=text, target_lang=target, html=html), shed=False)
     # alternatives: lấy mẫu thêm ở nhiệt độ cao rồi loại trùng với bản chính
-    alt_tasks = [_translate(TranslateRequest(text=text, target_lang=target, html=html, temperature=1.3, diverse=True))
+    alt_tasks = [_translate(TranslateRequest(text=text, target_lang=target, html=html, temperature=1.3, diverse=True),
+                            shed=False)
                  for _ in range(n_alt * 2)]  # lấy dư vì nhiều mẫu trùng bản chính
     main, *alts = await asyncio.gather(main_task, *alt_tasks)
     seen, out = {main.casefold()}, []
@@ -371,7 +479,8 @@ async def _lt_one(text: str, target: str, html: bool, n_alt: int) -> tuple[str, 
 
 @app.post("/translate", tags=["LibreTranslate"], summary="Dịch (tương thích LibreTranslate)",
           responses={400: {"description": "Tham số không hợp lệ"}, 403: {"description": "API key không hợp lệ"},
-                     429: {"description": "Quá giới hạn tần suất"}, 502: {"description": "llama-server lỗi"}})
+                     429: {"description": "Quá giới hạn tần suất"}, 502: {"description": "llama-server lỗi"},
+                     503: {"description": "Hàng đợi đầy"}})
 async def lt_translate(req: LTRequest, keys: tuple[str, str] = Depends(header_keys)):
     """`q` là chuỗi hoặc mảng (tối đa 32, hoặc 8 khi `alternatives` > 0). `source`: en, ja, vi, auto.
     `target`: en, ja, vi. `format`: text hoặc html."""
@@ -393,6 +502,7 @@ async def lt_translate(req: LTRequest, keys: tuple[str, str] = Depends(header_ke
         return _lt_error(400, "Too many texts (max 32, or 8 when alternatives > 0)")
     if any(len(t) > settings.max_chars for t in texts):
         return _lt_error(400, f"Text too long (max {settings.max_chars} characters)")
+    _check_queue()
     res = await asyncio.gather(*(_lt_one(t, req.target, req.format == "html", n_alt) for t in texts))
     if isinstance(req.q, str):
         main, alts = res[0]

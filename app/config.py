@@ -7,6 +7,11 @@ class Settings(BaseSettings):
     show_monitor: bool = False     # trang tài nguyên / và /api/stats
     rate_limit_per_min: int = 30   # mỗi IP, 0 = tắt
     max_chars: int = 5000          # mỗi đoạn q
+    cors_origins: str = "*"        # origin được gọi từ trình duyệt, cách nhau dấu phẩy; rỗng = tắt CORS
+    redis_url: str = ""            # cache + rate limit dùng chung giữa các replica; rỗng = chỉ dùng RAM
+    cache_ttl: int = 7 * 24 * 3600  # giây, cho cache trong Redis
+    max_concurrency: int = 4       # số lệnh gọi model song song, nên bằng số slot của llama-server
+    max_queue: int = 32            # số lệnh được chờ slot; đầy thì trả 503
     api_key: str = ""  # rỗng = không yêu cầu key (chỉ nên dùng nội bộ)
     # Tham số khuyến nghị của Tencent cho Hy-MT3 1.8B/7B
     temperature: float = 0.7
