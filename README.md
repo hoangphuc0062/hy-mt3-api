@@ -62,6 +62,17 @@ curl -X POST localhost:8000/v1/translate -H 'X-API-Key: <key>' -H 'content-type:
 - Cache LRU 1000 mục trong bộ nhớ của process (mất khi restart). Chỉ lưu kết quả `finish=stop`; `diverse` và stream không dùng cache.
 - Client tới llama-server tự retry 2 lần khi lỗi kết nối (không retry timeout hay lỗi HTTP).
 
+## Log ra file (trên host)
+Log nằm trên host ở `./logs`, **mỗi ngày một file** `logs/YYYY-MM-DD.log` (giờ Việt Nam, giữ 30 file). Console vẫn in như cũ.
+
+```
+08:09:19  OK        DỊCH  198ms (chờ 0ms)  token vào 27, ra 9
+08:09:19  OK        REQUEST  200  POST /v1/translate  (từ 172.20.0.1)
+```
+- Xem hôm nay: `tail -f logs/$(date +%F).log`
+- Chỉ xem lỗi và cảnh báo: `grep -E 'ERROR|WARNING' logs/*.log`
+- Healthcheck `/health` thành công không được ghi. Log không chứa nội dung dịch hay API key.
+
 ## Đánh giá chất lượng
 `EVAL_URL=http://127.0.0.1:8000 API_KEY=<key> python scripts/eval.py` — dịch các câu trong `scripts/eval_set.jsonl`, in chrF từng câu và trung bình. Các reference là seed do máy viết, cần người kiểm tra lại trước khi tin số liệu.
 

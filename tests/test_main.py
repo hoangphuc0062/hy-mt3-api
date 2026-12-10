@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import logging
 from pathlib import Path
 
 import httpx
@@ -121,3 +122,22 @@ def test_chrf():
     spec.loader.exec_module(ev)
     assert ev.chrf("Xin chào bạn", "Xin chào bạn") == pytest.approx(1.0)
     assert ev.chrf("abcdef", "uvwxyz") == 0.0
+
+
+def test_file_log_gets_info_once(tmp_path):
+    main.setup_file_logging(str(tmp_path))
+    main.setup_file_logging(str(tmp_path))  # gọi lần 2 không được thêm handler
+    try:
+        main.logger.info("probe line")
+        for h in main.logger.handlers:
+            h.flush()
+        lines = next(tmp_path.glob("????-??-??.log")).read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 1 and "OK" in lines[0] and "probe line" in lines[0]
+    finally:
+        for name in ("uvicorn.error", "uvicorn.access"):
+            lg = logging.getLogger(name)
+            for h in list(lg.handlers):
+                if getattr(h, "baseFilename", "").startswith(str(tmp_path)):
+                    lg.removeHandler(h)
+                    h.close()
+            lg.setLevel(logging.NOTSET)

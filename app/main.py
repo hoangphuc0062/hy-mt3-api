@@ -1,7 +1,10 @@
 import asyncio
+import glob
 import hmac
 import json
 import logging
+import logging.handlers
+import os
 import time
 from collections import OrderedDict, defaultdict, deque
 from contextlib import asynccontextmanager
@@ -19,6 +22,62 @@ from .languages import resolve
 from .prompts import build_prompt
 
 logger = logging.getLogger("uvicorn.error")
+
+
+class DailyFile(logging.FileHandler):
+    """Mỗi ngày một file <log_dir>/YYYY-MM-DD.log, giữ 30 file mới nhất."""
+
+    def __init__(self, log_dir: str):
+        self.dir = os.path.abspath(log_dir)
+        os.makedirs(self.dir, exist_ok=True)
+        super().__init__(self._today(), encoding="utf-8", delay=True)
+
+    def _today(self) -> str:
+        return os.path.join(self.dir, time.strftime("%Y-%m-%d.log"))
+
+    def emit(self, record):
+        if self.baseFilename != self._today():  # sang ngày mới
+            self.close()
+            self.baseFilename = self._today()
+            for old in sorted(glob.glob(os.path.join(self.dir, "????-??-??.log")))[:-29]:
+                os.remove(old)
+        super().emit(record)
+
+
+class ReadableFormatter(logging.Formatter):
+    def format(self, record):
+        level = {"WARNING": "WARNING", "ERROR": "ERROR", "CRITICAL": "ERROR"}.get(record.levelname, "OK")
+        if record.name == "uvicorn.access":
+            ip, method, path, _, status = record.args
+            level = "ERROR" if status >= 400 else "OK"
+            msg = f"REQUEST  {status}  {method} {path}  (từ {ip.rsplit(':', 1)[0]})"
+        else:
+            msg = record.getMessage()
+            if record.exc_info:
+                msg += "\n" + self.formatException(record.exc_info)
+        return f"{self.formatTime(record, '%H:%M:%S')}  {level:<8}  {msg}"
+
+
+def _skip_healthcheck(record) -> bool:
+    return not (record.name == "uvicorn.access" and record.args[2] == "/health" and record.args[4] == 200)
+
+
+def setup_file_logging(log_dir: str) -> None:
+    # Thêm handler file cho log uvicorn (console giữ nguyên); gọi nhiều lần vẫn chỉ có một handler
+    if not log_dir:
+        return
+    loggers = [logging.getLogger(n) for n in ("uvicorn.error", "uvicorn.access")]
+    if any(getattr(h, "dir", None) == os.path.abspath(log_dir) for lg in loggers for h in lg.handlers):
+        return
+    handler = DailyFile(log_dir)
+    handler.setFormatter(ReadableFormatter())
+    handler.addFilter(_skip_healthcheck)
+    for lg in loggers:
+        lg.setLevel(logging.INFO)  # log gọi model là INFO; không đặt thì root (WARNING) sẽ nuốt
+        lg.addHandler(handler)
+
+
+setup_file_logging(settings.log_dir)
 
 
 @asynccontextmanager
@@ -134,9 +193,17 @@ def _payload(req: TranslateRequest) -> dict:
 def _log_call(kind: str, queue_ms: float, model_ms: float, usage: dict | None, finish: str | None, cache: str):
     # Không ghi text, prompt, bản dịch hay API key; finish=length (bị cắt) thì log cảnh báo
     u = usage or {}
-    args = (kind, queue_ms, model_ms, u.get("prompt_tokens"), u.get("completion_tokens"), finish, cache)
-    (logger.warning if finish == "length" else logger.info)(
-        "%s queue=%dms model=%dms prompt_tokens=%s completion_tokens=%s finish=%s cache=%s", *args)
+    name = "DỊCH (stream)" if kind == "stream" else "DỊCH"
+    if cache == "hit":
+        msg = f"{name}  lấy từ cache"
+    else:
+        msg = (f"{name}  {model_ms:.0f}ms (chờ {queue_ms:.0f}ms)  token vào {u.get('prompt_tokens', '?')}, "
+               f"ra {u.get('completion_tokens', '?')}")
+    if finish == "length":
+        msg += "  BỊ CẮT do hết token"
+    elif finish != "stop":
+        msg += f"  chưa xong (finish={finish})"
+    (logger.warning if finish == "length" else logger.info)(msg)
 
 
 # shortcut: cache LRU chỉ trong bộ nhớ của process, mất khi restart và không chia sẻ giữa worker

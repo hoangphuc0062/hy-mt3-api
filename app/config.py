@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     top_k: int = 20
     repetition_penalty: float = 1.05
     max_tokens: int = 4096
+    log_dir: str = ""              # rỗng = không ghi file log; có thì ghi <log_dir>/api.log, xoay mỗi nửa đêm
 
 
 settings = Settings()

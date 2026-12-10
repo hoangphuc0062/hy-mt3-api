@@ -28,6 +28,8 @@ services:
     build: .
     environment:
       LLAMA_URL: http://llama:8080
+      LOG_DIR: /srv/logs
+      TZ: Asia/Ho_Chi_Minh          # xoay log đúng nửa đêm giờ Việt Nam
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: utility
     env_file: [.env]
@@ -36,6 +38,7 @@ services:
       - "10.10.10.10:80:8000"   # origin thật của tunnel (xem log cloudflared)
     volumes:
       - stats:/stats:ro
+      - ./logs:/srv/logs
     deploy:
       resources:
         reservations:
